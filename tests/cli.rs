@@ -2193,3 +2193,95 @@ fn mid_batch_failure_records_completed_deletion_and_keeps_local_data() {
         ["started", "deleting", "removed", "deleting", "failed"]
     );
 }
+
+fn plan_with_lsof_stderr(f: &Fixture, stderr: &str) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = f.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let lsof = bin.join("lsof");
+    fs::write(&lsof, "#!/bin/sh\ncat \"$KEEPER_TEST_LSOF_STDERR\" >&2\n").unwrap();
+    fs::set_permissions(&lsof, fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr_file = f.root.join("lsof.err");
+    fs::write(&stderr_file, stderr).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_keeper"))
+        .args(["plan", f.project.to_str().unwrap()])
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("KEEPER_TEST_LSOF_STDERR", &stderr_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn unstatable(fs_type: &str, mount: &str) -> String {
+    format!("lsof: WARNING: can't stat() {fs_type} file system {mount}\n      Output information may be incomplete.\n")
+}
+
+#[test]
+fn unrelated_unstatable_mounts_do_not_block_cleanup() {
+    let f = Fixture::new();
+    let stderr = unstatable("overlay", "/var/lib/docker/rootfs/overlayfs/88fa4a22")
+        + "      assuming \"dev=2c\" from mount table\n"
+        + &unstatable("nsfs", "/run/docker/netns/f425a444c79c");
+    let plan = plan_with_lsof_stderr(&f, &stderr);
+    assert_eq!(plan["targets"].as_array().unwrap().len(), 1, "{plan}");
+    assert!(plan["warning"].is_null(), "{plan}");
+}
+
+#[test]
+fn unstatable_mount_at_inside_or_above_project_blocks_cleanup() {
+    let f = Fixture::new();
+    let project = f.project.to_str().unwrap();
+    for mount in [
+        project.to_owned(),
+        format!("{project}/node_modules"),
+        f.root.to_str().unwrap().to_owned(),
+        format!("/System/Volumes/Data{project}"),
+    ] {
+        let plan = plan_with_lsof_stderr(&f, &unstatable("fuse.sshfs", &mount));
+        assert!(plan["targets"].as_array().unwrap().is_empty(), "{plan}");
+        assert!(
+            plan["blocked"][0]["reasons"][0]
+                .as_str()
+                .unwrap()
+                .contains("cannot inspect"),
+            "{plan}"
+        );
+    }
+    assert!(f.cache().join("generated").exists());
+}
+
+#[test]
+fn other_lsof_stderr_still_blocks_cleanup() {
+    let f = Fixture::new();
+    for stderr in [
+        "lsof: WARNING: can't stat() fuse file system /tmp/x\n",
+        "      Output information may be incomplete.\n",
+        "lsof: no pwd entry for UID 1001\n",
+        "\n",
+        &(unstatable("overlay", "/var/lib/docker/a") + "\n"),
+        &(unstatable("overlay", "/var/lib/docker/a")
+            + "      assuming \"dev=2c\" from mount table\n"
+            + "      assuming \"dev=2c\" from mount table\n"),
+        &(unstatable("overlay", "/var/lib/docker/a") + "lsof: unexpected\n"),
+        &unstatable("overlay", "relative/mount"),
+        &unstatable("overlay", "/var/lib/docker/a\\x20b"),
+    ] {
+        let plan = plan_with_lsof_stderr(&f, stderr);
+        assert!(
+            plan["targets"].as_array().unwrap().is_empty(),
+            "{stderr:?} {plan}"
+        );
+        assert!(
+            plan["warning"].as_str().unwrap().contains("incomplete"),
+            "{plan}"
+        );
+    }
+}

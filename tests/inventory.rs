@@ -697,3 +697,41 @@ fn inventory_reports_cannot_be_applied_and_mutation_flags_are_refused() {
         assert!(!out.status.success());
     }
 }
+
+#[test]
+fn inventory_accepts_unstatable_mount_warnings_only_outside_its_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.write("idle/data", "idle");
+    f.write(
+        "bin/lsof",
+        "#!/bin/sh\ncat \"$KEEPER_TEST_LSOF_STDERR\" >&2\n",
+    );
+    let bin = f.0.join("bin");
+    fs::set_permissions(bin.join("lsof"), fs::Permissions::from_mode(0o700)).unwrap();
+    let inside = format!("{}/idle", f.0.display());
+    for (mount, hidden) in [
+        ("/var/lib/docker/rootfs/overlayfs/88fa", false),
+        (&inside[..], true),
+    ] {
+        let stderr = f.0.join("bin/lsof.err");
+        fs::write(&stderr, format!("lsof: WARNING: can't stat() overlay file system {mount}\n      Output information may be incomplete.\n")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_keeper"))
+            .args(["inventory", f.0.to_str().unwrap(), "--json"])
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("KEEPER_TEST_LSOF_STDERR", &stderr)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warning = report["process_inspection_warning"].as_str();
+        assert_eq!(
+            warning.is_some_and(|w| w.contains("cannot inspect")),
+            hidden,
+            "{report}"
+        );
+        assert_eq!(warning.is_none(), !hidden, "{report}");
+    }
+}

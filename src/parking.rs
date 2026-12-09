@@ -349,7 +349,7 @@ pub fn plan(project: &Path, days: u32, only: Option<&Path>) -> Result<Value> {
     let project = fs::canonicalize(project)?;
     let project_dir = Dir::open_ambient_dir(&project, cap_std::ambient_authority())?;
     let opened = opened_paths();
-    let report = inspect(&project, days, opened.as_ref().ok().map(Vec::as_slice))?;
+    let report = inspect(&project, days, opened.as_ref().ok())?;
     let context = json!({"idle_days": report.idle_days, "linked_worktree": report.worktree,
         "missing_tracked_files": {"count": report.missing_files, "examples": report.missing_examples}});
     let mut targets = Vec::new();
