@@ -221,8 +221,8 @@ fn mount_overlaps(mount: &Path, path: &Path) -> bool {
         p.strip_prefix("/System/Volumes/Data")
             .map_or_else(|_| p.to_path_buf(), |rest| Path::new("/").join(rest))
     };
-    let (mount, path) = (plain(mount), plain(path));
-    mount.starts_with(&path) || path.starts_with(&mount)
+    let overlaps = |m: &Path, p: &Path| m.starts_with(p) || p.starts_with(m);
+    overlaps(mount, path) || overlaps(&plain(mount), &plain(path))
 }
 
 fn opened_paths() -> Result<OpenedPaths> {
@@ -714,10 +714,18 @@ fn main_result() -> Result<bool> {
                 }
             }
             let processes = opened_paths();
+            let mut reports = Vec::new();
+            for path in found {
+                match inspect(&path, days, processes.as_ref().ok()) {
+                    Ok(report) => reports.push(report),
+                    Err(e) => errors.push(json!({"project": path, "error": e.to_string()})),
+                }
+            }
+            // Compare with the canonical project paths that inspect() checked.
             let hidden = processes.as_ref().map_or(Vec::new(), |o| {
                 o.unstatable_mounts
                     .iter()
-                    .filter(|m| found.iter().any(|p| mount_overlaps(m, p)))
+                    .filter(|m| reports.iter().any(|r| mount_overlaps(m, &r.project)))
                     .collect::<Vec<_>>()
             });
             let warning = processes.as_ref().err().map(ToString::to_string).or_else(|| {
@@ -727,13 +735,6 @@ fn main_result() -> Result<bool> {
                     m.to_string_lossy()
                 ))
             });
-            let mut reports = Vec::new();
-            for path in found {
-                match inspect(&path, days, processes.as_ref().ok()) {
-                    Ok(report) => reports.push(report),
-                    Err(e) => errors.push(json!({"project": path, "error": e.to_string()})),
-                }
-            }
             reports.sort_by_key(|r| {
                 std::cmp::Reverse(r.candidates.iter().map(|c| c.bytes).sum::<u64>())
             });
@@ -866,6 +867,11 @@ mod tests {
         assert!(mount_overlaps(Path::new("/Users"), data));
         assert!(!mount_overlaps(Path::new("/Users/u/other"), data));
         assert!(!mount_overlaps(Path::new("/Users/u/proj2"), plain));
+        assert!(mount_overlaps(Path::new("/System"), data));
+        assert!(mount_overlaps(
+            &data.join("mnt"),
+            Path::new("/System/Volumes")
+        ));
     }
     #[test]
     fn elevated_scan_checks_all_users() {

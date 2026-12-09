@@ -2236,8 +2236,8 @@ fn unrelated_unstatable_mounts_do_not_block_cleanup() {
     assert_eq!(plan["targets"].as_array().unwrap().len(), 1, "{plan}");
     assert!(plan["warning"].is_null(), "{plan}");
     let scan_args = ["scan", f.project.to_str().unwrap(), "--json"];
-    let (_, scan) = keeper_with_lsof_stderr(&f, &stderr, &scan_args);
-    assert!(scan["warning"].is_null(), "{scan}");
+    let (ok, scan) = keeper_with_lsof_stderr(&f, &stderr, &scan_args);
+    assert!(ok && scan["warning"].is_null(), "{scan}");
 }
 
 #[test]
@@ -2260,8 +2260,9 @@ fn unstatable_mount_at_inside_or_above_project_blocks_cleanup() {
             "{plan}"
         );
         let scan_args = ["scan", project, "--json"];
-        let (_, scan) = keeper_with_lsof_stderr(&f, &unstatable("fuse.sshfs", &mount), &scan_args);
-        assert_eq!(scan["complete"], false, "{scan}");
+        let (ok, scan) = keeper_with_lsof_stderr(&f, &unstatable("fuse.sshfs", &mount), &scan_args);
+        // scan's exit code follows per-project errors, as for an lsof failure.
+        assert!(ok && scan["complete"] == false, "{scan}");
         assert!(
             scan["warning"].as_str().unwrap().contains("cannot inspect"),
             "{scan}"
