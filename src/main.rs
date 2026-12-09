@@ -187,8 +187,7 @@ struct OpenedPaths {
 }
 
 /// Accepts lsof stderr only when every line is a `can't stat()` mount warning
-/// followed by lsof's incomplete-output line (and its optional `assuming
-/// "dev=..."` line), and returns those mounts. Any other stderr means the
+/// followed by lsof's incomplete-output line, and returns those mounts. Any other stderr means the
 /// process view is incomplete in an unknown place.
 fn unstatable_mounts(stderr: &[u8]) -> Option<Vec<PathBuf>> {
     let mut mounts = Vec::new();
@@ -198,8 +197,7 @@ fn unstatable_mounts(stderr: &[u8]) -> Option<Vec<PathBuf>> {
     let mut lines = stderr
         .strip_suffix(b"\n")
         .unwrap_or(stderr)
-        .split(|c| *c == b'\n')
-        .peekable();
+        .split(|c| *c == b'\n');
     while let Some(line) = lines.next() {
         let rest = line.strip_prefix(b"lsof: WARNING: can't stat() ")?;
         let (_fs_type, rest) = rest.split_at(rest.iter().position(|c| *c == b' ')?);
@@ -211,23 +209,20 @@ fn unstatable_mounts(stderr: &[u8]) -> Option<Vec<PathBuf>> {
         {
             return None;
         }
-        lines.next_if(|l| {
-            l.starts_with(b"      assuming \"dev=") && l.ends_with(b"\" from mount table")
-        });
         mounts.push(PathBuf::from(OsStr::from_bytes(mount)));
     }
     Some(mounts)
 }
 
-/// True when `mount` is at, inside or above `path`. A macOS mount table can
-/// use the `/System/Volumes/Data` spelling of a canonical path.
+/// True when `mount` is at, inside or above `path`. Either side can use the
+/// macOS `/System/Volumes/Data` spelling of the other.
 fn mount_overlaps(mount: &Path, path: &Path) -> bool {
-    let data = mount
-        .strip_prefix("/System/Volumes/Data")
-        .ok()
-        .map(|m| Path::new("/").join(m));
-    let overlaps = |m: &Path| m.starts_with(path) || path.starts_with(m);
-    overlaps(mount) || data.is_some_and(|m| overlaps(&m))
+    let plain = |p: &Path| {
+        p.strip_prefix("/System/Volumes/Data")
+            .map_or_else(|_| p.to_path_buf(), |rest| Path::new("/").join(rest))
+    };
+    let (mount, path) = (plain(mount), plain(path));
+    mount.starts_with(&path) || path.starts_with(&mount)
 }
 
 fn opened_paths() -> Result<OpenedPaths> {
@@ -719,7 +714,19 @@ fn main_result() -> Result<bool> {
                 }
             }
             let processes = opened_paths();
-            let warning = processes.as_ref().err().map(ToString::to_string);
+            let hidden = processes.as_ref().map_or(Vec::new(), |o| {
+                o.unstatable_mounts
+                    .iter()
+                    .filter(|m| found.iter().any(|p| mount_overlaps(m, p)))
+                    .collect::<Vec<_>>()
+            });
+            let warning = processes.as_ref().err().map(ToString::to_string).or_else(|| {
+                hidden.first().map(|m| format!(
+                    "lsof cannot inspect {} filesystem(s) mounted at, inside or above scanned projects (first: {}); cleanup is blocked there",
+                    hidden.len(),
+                    m.to_string_lossy()
+                ))
+            });
             let mut reports = Vec::new();
             for path in found {
                 match inspect(&path, days, processes.as_ref().ok()) {
@@ -850,6 +857,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mount_overlap_accepts_either_data_volume_spelling() {
+        let data = Path::new("/System/Volumes/Data/Users/u/proj");
+        let plain = Path::new("/Users/u/proj");
+        assert!(mount_overlaps(&data.join("mnt"), plain));
+        assert!(mount_overlaps(&plain.join("mnt"), data));
+        assert!(mount_overlaps(Path::new("/Users"), data));
+        assert!(!mount_overlaps(Path::new("/Users/u/other"), data));
+        assert!(!mount_overlaps(Path::new("/Users/u/proj2"), plain));
+    }
     #[test]
     fn elevated_scan_checks_all_users() {
         assert!(!process_args(0).contains(&"-u".to_owned()));
