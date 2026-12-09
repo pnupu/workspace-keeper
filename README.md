@@ -229,6 +229,11 @@ commands, install scripts, or agent-supplied shell code.
 - Every target is checked before the first deletion, and each is checked again
   immediately before deletion. Existing pins and detected active processes block
   execution. Same-project Keeper runs are serialized with a private lock.
+- Any `lsof` failure or stderr output blocks cleanup, with one exception: a
+  `can't stat()` warning about a mounted filesystem (for example a root-owned
+  Docker mount) blocks only projects at, inside or above that mount. When such
+  a mount is at, inside or above an inventory root, negative activity is
+  unknown for the whole inventory.
 - Directory components are checked individually. The final fingerprint and
   removal use the same open directory handle, so ancestor swaps cannot redirect
   deletion to another tree. Symlink destinations are not cleanup targets.

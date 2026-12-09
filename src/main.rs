@@ -180,14 +180,64 @@ fn decode_process_path(input: &[u8]) -> Option<(PathBuf, bool)> {
     Some((PathBuf::from(OsStr::from_bytes(&bytes)), ambiguous))
 }
 
-fn opened_paths() -> Result<Vec<PathBuf>> {
+struct OpenedPaths {
+    paths: Vec<PathBuf>,
+    /// Files open on these mounts are invisible to lsof.
+    unstatable_mounts: Vec<PathBuf>,
+}
+
+/// Accepts lsof stderr only when every line is a `can't stat()` mount warning
+/// followed by lsof's incomplete-output line, and returns those mounts. Any other stderr means the
+/// process view is incomplete in an unknown place.
+fn unstatable_mounts(stderr: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut mounts = Vec::new();
+    if stderr.is_empty() {
+        return Some(mounts);
+    }
+    let mut lines = stderr
+        .strip_suffix(b"\n")
+        .unwrap_or(stderr)
+        .split(|c| *c == b'\n');
+    while let Some(line) = lines.next() {
+        let rest = line.strip_prefix(b"lsof: WARNING: can't stat() ")?;
+        let (_fs_type, rest) = rest.split_at(rest.iter().position(|c| *c == b' ')?);
+        let mount = rest.strip_prefix(b" file system ")?;
+        // Escaped or relative names cannot be compared with project paths.
+        if !mount.starts_with(b"/")
+            || mount.iter().any(|c| matches!(c, b'\\' | b'^'))
+            || lines.next()? != b"      Output information may be incomplete."
+        {
+            return None;
+        }
+        mounts.push(PathBuf::from(OsStr::from_bytes(mount)));
+    }
+    Some(mounts)
+}
+
+/// True when `mount` is at, inside or above `path`. On macOS, either side can
+/// use the `/System/Volumes/Data` spelling of the other.
+fn mount_overlaps(mount: &Path, path: &Path) -> bool {
+    let plain = |p: &Path| {
+        p.strip_prefix("/System/Volumes/Data")
+            .map_or_else(|_| p.to_path_buf(), |rest| Path::new("/").join(rest))
+    };
+    let overlaps = |m: &Path, p: &Path| m.starts_with(p) || p.starts_with(m);
+    overlaps(mount, path) || (cfg!(target_os = "macos") && overlaps(&plain(mount), &plain(path)))
+}
+
+fn opened_paths() -> Result<OpenedPaths> {
     // Do not let the inspection child introduce project activity through its cwd.
     let output = run(Command::new("lsof")
         .current_dir("/")
         .args(process_args(current_uid()?)))?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    let mounts = output
+        .status
+        .success()
+        .then(|| unstatable_mounts(&output.stderr))
+        .flatten();
+    let Some(unstatable_mounts) = mounts else {
         return Err("Process inspection incomplete; cleanup blocked".into());
-    }
+    };
     let mut paths = Vec::new();
     let mut pid = 0;
     for field in output.stdout.split(|c| *c == 0) {
@@ -204,7 +254,10 @@ fn opened_paths() -> Result<Vec<PathBuf>> {
             paths.push(fs::canonicalize(&path).unwrap_or(path));
         }
     }
-    Ok(paths)
+    Ok(OpenedPaths {
+        paths,
+        unstatable_mounts,
+    })
 }
 
 fn entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
@@ -351,7 +404,7 @@ impl Report {
     }
 }
 
-fn inspect(project: &Path, days: u32, opened: Option<&[PathBuf]>) -> Result<Report> {
+fn inspect(project: &Path, days: u32, opened: Option<&OpenedPaths>) -> Result<Report> {
     let project = fs::canonicalize(project)?;
     if output_path(&g(&project, &["rev-parse", "--show-toplevel"])?) != project {
         return Err("Not a Git project root".into());
@@ -370,10 +423,21 @@ fn inspect(project: &Path, days: u32, opened: Option<&[PathBuf]>) -> Result<Repo
     }
     match opened {
         None => reasons.push("process inspection unavailable".to_owned()),
-        Some(paths) if paths.iter().any(|p| p.starts_with(&project)) => {
+        Some(opened) if opened.paths.iter().any(|p| p.starts_with(&project)) => {
             reasons.push("running process has files or cwd in project".to_owned())
         }
-        _ => (),
+        Some(opened) => {
+            if let Some(mount) = opened
+                .unstatable_mounts
+                .iter()
+                .find(|m| mount_overlaps(m, &project))
+            {
+                reasons.push(format!(
+                    "lsof cannot inspect the filesystem mounted at {} (at, inside or above project)",
+                    mount.to_string_lossy()
+                ))
+            }
+        }
     }
     let mut newest = 0;
     let mut missing_files = 0;
@@ -650,14 +714,32 @@ fn main_result() -> Result<bool> {
                 }
             }
             let processes = opened_paths();
-            let warning = processes.as_ref().err().map(ToString::to_string);
+            // Compare canonical paths, as inspect() does, also for projects
+            // whose inspection fails.
+            let scanned = found
+                .iter()
+                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect::<Vec<_>>();
             let mut reports = Vec::new();
             for path in found {
-                match inspect(&path, days, processes.as_ref().ok().map(Vec::as_slice)) {
+                match inspect(&path, days, processes.as_ref().ok()) {
                     Ok(report) => reports.push(report),
                     Err(e) => errors.push(json!({"project": path, "error": e.to_string()})),
                 }
             }
+            let hidden = processes.as_ref().map_or(Vec::new(), |o| {
+                o.unstatable_mounts
+                    .iter()
+                    .filter(|m| scanned.iter().any(|p| mount_overlaps(m, p)))
+                    .collect::<Vec<_>>()
+            });
+            let warning = processes.as_ref().err().map(ToString::to_string).or_else(|| {
+                hidden.first().map(|m| format!(
+                    "lsof cannot inspect {} filesystem(s) mounted at, inside or above scanned projects (first: {}); cleanup is blocked there",
+                    hidden.len(),
+                    m.to_string_lossy()
+                ))
+            });
             reports.sort_by_key(|r| {
                 std::cmp::Reverse(r.candidates.iter().map(|c| c.bytes).sum::<u64>())
             });
@@ -781,6 +863,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mount_overlap_accepts_either_data_volume_spelling_on_macos() {
+        let data = Path::new("/System/Volumes/Data/Users/u/proj");
+        let plain = Path::new("/Users/u/proj");
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(mount_overlaps(&data.join("mnt"), plain), macos);
+        assert_eq!(mount_overlaps(&plain.join("mnt"), data), macos);
+        assert_eq!(mount_overlaps(Path::new("/Users"), data), macos);
+        assert!(!mount_overlaps(Path::new("/Users/u/other"), data));
+        assert!(!mount_overlaps(Path::new("/Users/u/proj2"), plain));
+        assert!(mount_overlaps(Path::new("/System"), data));
+        assert!(mount_overlaps(
+            &data.join("mnt"),
+            Path::new("/System/Volumes")
+        ));
+    }
     #[test]
     fn elevated_scan_checks_all_users() {
         assert!(!process_args(0).contains(&"-u".to_owned()));

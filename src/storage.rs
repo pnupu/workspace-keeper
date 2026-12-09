@@ -732,16 +732,37 @@ fn collect_process_paths(
     })
 }
 
-fn inventory_process_paths(started: Instant, max_seconds: u64) -> Result<ProcessPaths> {
+fn inventory_process_paths(
+    started: Instant,
+    max_seconds: u64,
+    roots: &[PreparedRoot],
+) -> Result<ProcessPaths> {
     // Keep cleanup's existing collector unchanged. Inventory deduplicates raw
     // names without filesystem calls, then resolves identities under its budget.
     let output = run(Command::new("lsof")
         .current_dir("/")
         .args(process_args(current_uid()?)))?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    let mounts = output
+        .status
+        .success()
+        .then(|| unstatable_mounts(&output.stderr))
+        .flatten();
+    let Some(mounts) = mounts else {
         return Err("Process inspection incomplete; activity is unknown".into());
+    };
+    let mut context = collect_process_paths(&output.stdout, started, max_seconds)?;
+    let hidden = mounts
+        .iter()
+        .filter(|m| roots.iter().any(|r| mount_overlaps(m, &r.path)))
+        .collect::<Vec<_>>();
+    if let Some(first) = hidden.first() {
+        context.warnings.push(format!(
+            "lsof cannot inspect {} filesystem(s) mounted at, inside or above the roots (first: {}); negative activity is unknown",
+            hidden.len(),
+            first.to_string_lossy()
+        ));
     }
-    collect_process_paths(&output.stdout, started, max_seconds)
+    Ok(context)
 }
 
 #[derive(Clone, Copy)]
@@ -901,7 +922,7 @@ pub fn inventory(
     let mut walker = Walker::new(depth, max_entries, max_seconds);
     let (selected, mut overlaps) = walker.prepare_roots(roots);
     let processes = if walker.within_time() {
-        inventory_process_paths(walker.started, max_seconds)
+        inventory_process_paths(walker.started, max_seconds, &selected)
     } else {
         Err("Process inspection skipped after inventory limit".into())
     };
