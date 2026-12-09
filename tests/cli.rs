@@ -2244,12 +2244,15 @@ fn unrelated_unstatable_mounts_do_not_block_cleanup() {
 fn unstatable_mount_at_inside_or_above_project_blocks_cleanup() {
     let f = Fixture::new();
     let project = f.project.to_str().unwrap();
-    for mount in [
+    let mut mounts = vec![
         project.to_owned(),
         format!("{project}/node_modules"),
         f.root.to_str().unwrap().to_owned(),
-        format!("/System/Volumes/Data{project}"),
-    ] {
+    ];
+    if cfg!(target_os = "macos") {
+        mounts.push(format!("/System/Volumes/Data{project}"));
+    }
+    for mount in mounts {
         let plan = plan_with_lsof_stderr(&f, &unstatable("fuse.sshfs", &mount));
         assert!(plan["targets"].as_array().unwrap().is_empty(), "{plan}");
         assert!(
@@ -2269,6 +2272,29 @@ fn unstatable_mount_at_inside_or_above_project_blocks_cleanup() {
         );
     }
     assert!(f.cache().join("generated").exists());
+}
+
+#[test]
+fn scan_names_mount_when_project_inspection_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let docker = f.project.join("docker");
+    fs::create_dir_all(docker.join("merged")).unwrap();
+    fs::write(f.project.join(".gitignore"), "node_modules/\ndocker/\n").unwrap();
+    f.git(&["commit", "-qam", "ignore docker"]);
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o000)).unwrap();
+    let mount = format!("{}/merged", docker.display());
+    let args = [
+        "scan",
+        f.project.to_str().unwrap(),
+        "--depth",
+        "0",
+        "--json",
+    ];
+    let (_, scan) = keeper_with_lsof_stderr(&f, &unstatable("overlay", &mount), &args);
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scan["complete"], false, "{scan}");
+    assert!(scan["warning"].as_str().unwrap().contains(&mount), "{scan}");
 }
 
 #[test]

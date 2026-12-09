@@ -214,15 +214,15 @@ fn unstatable_mounts(stderr: &[u8]) -> Option<Vec<PathBuf>> {
     Some(mounts)
 }
 
-/// True when `mount` is at, inside or above `path`. Either side can use the
-/// macOS `/System/Volumes/Data` spelling of the other.
+/// True when `mount` is at, inside or above `path`. On macOS, either side can
+/// use the `/System/Volumes/Data` spelling of the other.
 fn mount_overlaps(mount: &Path, path: &Path) -> bool {
     let plain = |p: &Path| {
         p.strip_prefix("/System/Volumes/Data")
             .map_or_else(|_| p.to_path_buf(), |rest| Path::new("/").join(rest))
     };
     let overlaps = |m: &Path, p: &Path| m.starts_with(p) || p.starts_with(m);
-    overlaps(mount, path) || overlaps(&plain(mount), &plain(path))
+    overlaps(mount, path) || (cfg!(target_os = "macos") && overlaps(&plain(mount), &plain(path)))
 }
 
 fn opened_paths() -> Result<OpenedPaths> {
@@ -714,6 +714,12 @@ fn main_result() -> Result<bool> {
                 }
             }
             let processes = opened_paths();
+            // Compare canonical paths, as inspect() does, also for projects
+            // whose inspection fails.
+            let scanned = found
+                .iter()
+                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect::<Vec<_>>();
             let mut reports = Vec::new();
             for path in found {
                 match inspect(&path, days, processes.as_ref().ok()) {
@@ -721,11 +727,10 @@ fn main_result() -> Result<bool> {
                     Err(e) => errors.push(json!({"project": path, "error": e.to_string()})),
                 }
             }
-            // Compare with the canonical project paths that inspect() checked.
             let hidden = processes.as_ref().map_or(Vec::new(), |o| {
                 o.unstatable_mounts
                     .iter()
-                    .filter(|m| reports.iter().any(|r| mount_overlaps(m, &r.project)))
+                    .filter(|m| scanned.iter().any(|p| mount_overlaps(m, p)))
                     .collect::<Vec<_>>()
             });
             let warning = processes.as_ref().err().map(ToString::to_string).or_else(|| {
@@ -859,12 +864,13 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn mount_overlap_accepts_either_data_volume_spelling() {
+    fn mount_overlap_accepts_either_data_volume_spelling_on_macos() {
         let data = Path::new("/System/Volumes/Data/Users/u/proj");
         let plain = Path::new("/Users/u/proj");
-        assert!(mount_overlaps(&data.join("mnt"), plain));
-        assert!(mount_overlaps(&plain.join("mnt"), data));
-        assert!(mount_overlaps(Path::new("/Users"), data));
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(mount_overlaps(&data.join("mnt"), plain), macos);
+        assert_eq!(mount_overlaps(&plain.join("mnt"), data), macos);
+        assert_eq!(mount_overlaps(Path::new("/Users"), data), macos);
         assert!(!mount_overlaps(Path::new("/Users/u/other"), data));
         assert!(!mount_overlaps(Path::new("/Users/u/proj2"), plain));
         assert!(mount_overlaps(Path::new("/System"), data));
